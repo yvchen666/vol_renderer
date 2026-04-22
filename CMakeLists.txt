@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(vol_renderer CXX C)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(deps)
+
+option(BUILD_ALL "Build all modules" ON)
+
+if(BUILD_ALL)
+    add_subdirectory(module01_volume_basics)
+    add_subdirectory(module02_ray_casting)
+    add_subdirectory(module03_transfer_function)
+    add_subdirectory(module04_mip_renderer)
+    add_subdirectory(module05_dvr_renderer)
+    add_subdirectory(module06_gradient_shading)
+    add_subdirectory(module07_marching_cubes)
+    add_subdirectory(module08_mpr_viewer)
+    add_subdirectory(module09_tf_editor)
+    add_subdirectory(module10_acceleration)
+    add_subdirectory(module11_dicom_loader)
+    add_subdirectory(module12_compute_shader)
+endif()
