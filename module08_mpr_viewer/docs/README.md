@@ -496,3 +496,312 @@ float normalized = (hu - HU_MIN) / (HU_MAX - HU_MIN);
 ---
 
 *Module 08 完。下一模块：Module 09 — 交互式传递函数编辑器*
+
+---
+
+## 6. 实现架构
+
+### 6.1 文件结构
+
+```
+module08_mpr_viewer/
+├── CMakeLists.txt
+├── include/
+│   └── mpr.h           # MPRView 结构体（sliceTransform, crosshairColor）
+├── shaders/
+│   ├── slice2d.vert    # 2D 切片顶点着色器（uSliceMat 矩阵驱动）
+│   ├── slice2d.frag    # 切片片段着色器（Window/Level映射）
+│   ├── dvr_simple.frag # 3D DVR 纵览（右上角视口）
+│   ├── crosshair.vert  # 交叉线顶点着色器
+│   └── crosshair.frag  # 交叉线片段着色器（单色）
+├── src/
+│   └── main.cpp        # 四视口布局、ImGui控制、交叉线渲染
+└── docs/
+    └── README.md
+```
+
+### 6.2 MPRView 结构体
+
+```cpp
+struct MPRView {
+    enum class Plane { Axial, Coronal, Sagittal };
+
+    Plane plane        = Plane::Axial;
+    float slicePos     = 0.5f;    // 切片位置 [0,1]
+    float windowCenter = 0.5f;    // 窗位（归一化）
+    float windowWidth  = 1.0f;    // 窗宽（归一化）
+
+    glm::mat4 sliceTransform() const;  // 生成切片矩阵
+    glm::vec3 crosshairColor() const;  // 颜色编码约定
+};
+```
+
+### 6.3 切片矩阵完整推导
+
+`sliceTransform()` 矩阵将 clip 坐标 `[-1,1]²` 映射到体纹理坐标 `[0,1]³`：
+
+**轴位（Axial，XY平面，Z固定）**：
+
+```
+clip(x,y) → tex(0.5+x*0.5, 0.5+y*0.5, slicePos)
+```
+
+矩阵（列主序，col0=X映射, col1=Y映射, col3=平移/偏移）：
+```
+| 0.5   0     0   0.5      |
+| 0     0.5   0   0.5      |
+| 0     0     0   slicePos |
+| 0     0     0   1        |
+```
+
+**冠状位（Coronal，XZ平面，Y固定）**：
+
+```
+clip(x,y) → tex(0.5+x*0.5, slicePos, 0.5+y*0.5)
+```
+
+**矢状位（Sagittal，YZ平面，X固定）**：
+
+```
+clip(x,y) → tex(slicePos, 0.5+x*0.5, 0.5+y*0.5)
+```
+
+---
+
+## 7. 关键代码解析
+
+### 7.1 Window/Level 着色器
+
+```glsl
+// slice2d.frag
+uniform float uWCenter;  // 窗位（归一化 [0,1]）
+uniform float uWWidth;   // 窗宽（归一化 [0,1]，范围可>1）
+
+float applyWindowLevel(float raw) {
+    float lo = uWCenter - uWWidth * 0.5;
+    float hi = uWCenter + uWWidth * 0.5;
+    return clamp((raw - lo) / (hi - lo), 0.0, 1.0);
+}
+
+void main() {
+    float raw    = texture(uVolume, vTexCoord).r;
+    float mapped = applyWindowLevel(raw);
+    fragColor = vec4(vec3(mapped), 1.0);  // 灰度输出
+}
+```
+
+### 7.2 四视口渲染循环
+
+```cpp
+// main.cpp 四视口渲染
+int hW = fbW/2, hH = fbH/2;
+
+// 左上：轴位（Axial）
+glViewport(0, hH, hW, hH);
+drawSlice(axial);
+drawCrosshairs(/* coronal.slicePos 水平线, sagittal.slicePos 竖线 */);
+
+// 右上：3D DVR
+glViewport(hW, hH, fbW-hW, hH);
+drawDVR();
+
+// 左下：冠状位（Coronal）
+glViewport(0, 0, hW, hH);
+drawSlice(coronal);
+drawCrosshairs(/* axial.slicePos 水平线, sagittal.slicePos 竖线 */);
+
+// 右下：矢状位（Sagittal）
+glViewport(hW, 0, fbW-hW, hH);
+drawSlice(sagittal);
+drawCrosshairs(/* axial.slicePos 水平线, coronal.slicePos 竖线 */);
+
+// 恢复全视口用于 ImGui
+glViewport(0, 0, fbW, fbH);
+ImGui::Render();
+```
+
+### 7.3 交叉线 NDC 坐标映射
+
+```cpp
+// 切片位置 [0,1] 转 NDC [-1,1]
+float hy = coronal.slicePos * 2.0f - 1.0f;  // 水平线 Y 坐标
+float vx = sagittal.slicePos * 2.0f - 1.0f;  // 竖线 X 坐标
+
+// 水平线（跨越整个视口宽度）
+drawLine(-1.0f, hy, 1.0f, hy);
+
+// 竖线（跨越整个视口高度）
+drawLine(vx, -1.0f, vx, 1.0f);
+```
+
+---
+
+## 8. 调用时序图
+
+```mermaid
+sequenceDiagram
+    participant User as 用户
+    participant Main as main.cpp
+    participant ImGui as ImGui
+    participant GL as OpenGL
+
+    Main->>GL: 生成体数据，上传 GL_R32F 3D 纹理
+    Main->>Main: 初始化四个 MPRView（Axial/Coronal/Sagittal + DVR）
+
+    loop 每帧
+        Main->>Main: glfwPollEvents()
+        Main->>ImGui: NewFrame()
+        User->>ImGui: 拖动切片滑条
+        ImGui->>Main: axial.slicePos 更新
+        Main->>ImGui: Render()
+
+        Note over Main,GL: 视口0：左上 Axial
+        Main->>GL: glViewport(0, hH, hW, hH)
+        Main->>GL: glUseProgram(sliceProg)
+        Main->>GL: glUniformMatrix4fv(uSliceMat, axial.sliceTransform())
+        Main->>GL: glUniform1f(uWCenter, wCenter)
+        Main->>GL: glDrawArrays(quad)
+        Main->>GL: 绘制交叉线（coronal Y 水平线 + sagittal X 竖线）
+
+        Note over Main,GL: 视口1：右上 3D DVR
+        Main->>GL: glViewport(hW, hH, hW, hH)
+        Main->>GL: glDrawArrays(quad) [dvr_simple.frag]
+
+        Note over Main,GL: 视口2：左下 Coronal
+        Main->>GL: glViewport(0, 0, hW, hH)
+        Main->>GL: glUniformMatrix4fv(uSliceMat, coronal.sliceTransform())
+        Main->>GL: glDrawArrays(quad)
+        Main->>GL: 绘制交叉线（axial Y + sagittal X）
+
+        Note over Main,GL: 视口3：右下 Sagittal
+        Main->>GL: glViewport(hW, 0, hW, hH)
+        Main->>GL: glDrawArrays(quad)
+        Main->>GL: 绘制交叉线
+
+        Main->>GL: glViewport(0, 0, fbW, fbH)
+        Main->>GL: ImGui_ImplOpenGL3_RenderDrawData()
+        Main->>GL: glfwSwapBuffers()
+    end
+```
+
+---
+
+## 9. 常用 CT 窗口预设表
+
+| 窗口名称 | 窗位 (Center HU) | 窗宽 (Width HU) | 归一化 Center | 归一化 Width | 适用组织 |
+|----------|-----------------|-----------------|--------------|--------------|----------|
+| 肺窗 | -600 | 1500 | 0.105 | 0.375 | 肺实质、支气管 |
+| 纵隔窗 | 40 | 400 | 0.285 | 0.100 | 心脏、血管、软组织 |
+| 骨窗 | 400 | 1800 | 0.350 | 0.450 | 骨骼、骨皮质 |
+| 腹窗 | 50 | 350 | 0.263 | 0.088 | 腹腔脏器 |
+| 脑窗 | 40 | 80 | 0.260 | 0.020 | 脑灰质、脑白质 |
+| 血管窗 | 300 | 800 | 0.325 | 0.200 | CTA 血管 |
+
+注：归一化值基于 HU 范围 [-1024, 3072]（总范围 4096）。
+公式：`normalized = (HU + 1024) / 4096`
+
+---
+
+## 10. 常见坑
+
+**坑1：矩阵列主序混乱**
+
+症状：切片方向全部错误（轴位显示矢状位内容）。原因：`glm::mat4` 是列主序，构造时参数顺序是"按列填入"而不是"按行填入"，容易混淆。
+修复：理解 `glm::mat4(c0, c1, c2, c3)` 中每个参数是一列，仔细验证每列的含义。
+
+**坑2：视口坐标原点在左下角**
+
+症状：视口顺序颠倒（上面的视口出现在窗口下方）。原因：OpenGL 坐标原点在左下，`glViewport(x, y, w, h)` 中 y=0 是窗口底部。
+修复：`glViewport(0, hH, hW, hH)` 才是上半部分，`glViewport(0, 0, hW, hH)` 才是下半部分。
+
+**坑3：交叉线坐标映射错误**
+
+症状：拖动轴位切片时，冠状位和矢状位中的交叉线位置不同步。原因：交叉线表示的是"另外两个视图的切片位置"，需要正确映射：轴位中的水平交叉线代表冠状位的 slicePos，竖线代表矢状位的 slicePos。
+修复：认真梳理三个平面的相互关系，绘制交叉示意图辅助理解。
+
+**坑4：Window/Level 范围溢出**
+
+症状：窗宽设为 0 时除零崩溃，或窗位/窗宽超出 [0,1] 范围时切片全黑/全白。原因：ImGui 滑条允许将窗宽设到 0，`(raw-lo)/(hi-lo)` 出现除零。
+修复：`uWWidth` 最小值限制为 0.01，并在 GLSL 中用 `clamp` 处理极端值。
+
+**坑5：imGui 窗口遮挡部分视口**
+
+症状：ImGui 控制面板覆盖了部分 DVR 视口内容。原因：ImGui 默认浮动在所有视口上方，位置可能重叠。
+修复：固定 ImGui 窗口位置（`ImGui::SetNextWindowPos`），或使用 ImGui Docking 布局。
+
+**坑6：多视口 ImGui 窗口交互问题**
+
+症状：鼠标在某个视口点击时，ImGui 也响应了点击。原因：未检查 `ImGui::GetIO().WantCaptureMouse`。
+修复：在自定义鼠标回调中加入 `if (ImGui::GetIO().WantCaptureMouse) return;`。
+
+**坑7：DVR 视口的相机姿态需要独立维护**
+
+症状：旋转 DVR 视口时影响了 MPR 切片方向。原因：共享了一个全局 OrbitCamera，而 MPR 不应受相机影响。
+修复：DVR 视口用独立的 `OrbitCamera g_dvrCamera`，MPR 切片矩阵与相机无关。
+
+**坑8：切片边界外区域的处理**
+
+症状：切片边缘出现拉伸或错误颜色，而不是黑色边框。原因：体纹理的 Wrap 模式为 `GL_REPEAT`，导致边界外坐标被重复。
+修复：将体纹理的 Wrap 模式设为 `GL_CLAMP_TO_BORDER`，并设置边界颜色为黑色（默认）。
+
+---
+
+## 11. 练习题
+
+### 练习 1：真实 CT 窗口预设
+
+在 ImGui 中添加预设下拉菜单，选择预设后自动设置 wCenter 和 wWidth：
+
+```cpp
+const char* presets[] = {"肺窗", "骨窗", "纵隔窗", "脑窗"};
+static int preset = 0;
+if (ImGui::Combo("CT 预设", &preset, presets, 4)) {
+    switch(preset) {
+        case 0: wCenter=0.105f; wWidth=0.375f; break;  // 肺窗
+        case 1: wCenter=0.350f; wWidth=0.450f; break;  // 骨窗
+        // ...
+    }
+}
+```
+
+### 练习 2：同步交叉线点击跳转
+
+在 MPR 视图中实现"点击跳转"：鼠标在轴位视图中点击某点，自动将冠状位和矢状位的切片跳转到对应位置：
+1. 将鼠标屏幕坐标转换到 NDC
+2. 将 NDC 转换到纹理坐标（通过 sliceTransform 逆矩阵）
+3. 提取对应的 x/y/z 分量，更新其他两个视图的 slicePos
+
+### 练习 3：测量工具
+
+在轴位视图中添加距离测量功能：
+- 左键点击放置第一个测量点
+- 拖动到第二点后显示像素距离和毫米距离（需要知道体素间距）
+- 在视图中绘制测量线段（ImDrawList::AddLine）
+
+### 练习 4：伪彩色映射
+
+当前切片只显示灰度。添加伪彩色（热图/冷暖色/彩虹）选项：
+- 创建一个 256×1 的 RGBA8 纹理作为颜色映射表
+- 在 slice2d.frag 中查询该纹理：`fragColor = texture(uColormap, vec2(mapped, 0.5))`
+- 在 ImGui 中切换不同颜色方案
+
+### 练习 5：斜切面（Oblique Slicing）
+
+MPR 的进阶版本：支持任意倾斜的切面。
+- 用户可以旋转切面法向量（ImGui 拖动 gizmo）
+- 切片矩阵中 col0/col1 不再是标准轴，而是旋转后的切平面基向量
+- 计算两个相互垂直的切平面内向量（法线的切空间基）
+
+---
+
+## 12. 延伸阅读
+
+| 资料 | 说明 |
+|------|------|
+| DICOM PS 3.3 §C.7.6.3 | 图像平面模块，Image Position/Orientation 标签定义 |
+| Rasband W. *Image J* | 开源医学图像处理，MPR 实现参考 |
+| 3D Slicer 文档 | 开源 MPR 查看器，工业级实现参考 |
+| OHIF Viewer | 基于 Web 的 DICOM MPR 查看器 |
+| Fenster A. et al. (2001) *3D Ultrasound Imaging* | 三平面重建在超声中的应用 |
+| Canny J. (1986) | 边缘检测，可用于 MPR 切片边缘增强 |
+

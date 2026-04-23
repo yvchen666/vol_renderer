@@ -412,3 +412,286 @@ std::sort(slices.begin(), slices.end(),
 - Shepp & Logan (1974)，IEEE Trans. Nuclear Science 21(3):21-43
 - dcm4che：开源 Java DICOM 库（参考实现）
 - OHIF Viewer：基于 Web 的 DICOM 查看器（参考实现）
+
+---
+
+## 7. 实现架构
+
+### 7.1 文件结构
+
+```
+module11_dicom_loader/
+├── CMakeLists.txt
+├── include/
+│   ├── dicom_loader.h    # DicomSlice, VolumeData, DicomSeries
+│   └── shepp_logan.h     # generateSheppLogan(int N)
+├── src/
+│   ├── dicom_loader.cpp  # DICOM 标签解析、HU 转换、切片排序
+│   ├── shepp_logan.cpp   # 10 椭球体叠加生成 Phantom
+│   └── main.cpp          # DVR 显示，命令行加载 DICOM 或自动 Phantom
+├── shaders/
+│   ├── dicom.vert
+│   └── dicom.frag        # TF 查表 + Over 合成
+└── README.md
+```
+
+### 7.2 关键类说明
+
+**DicomSlice**：表示单张 DICOM 文件（通常是一张 2D 图像）：
+- 存储关键元数据（Rows, Cols, PixelSpacing, SliceLocation, RescaleSlope/Intercept）
+- 原始像素数据 `std::vector<int16_t>`（存储值，需通过 toHU() 转换）
+
+**DicomSeries**：管理一个序列（通常是一个 CT 检查的所有切片）：
+- `loadDirectory(dir)`：扫描目录中所有 .dcm 文件，排序后加载
+- `toVolumeData(huMin, huMax)`：转换为归一化 [0,1] 的 3D 体数据
+
+**VolumeData**：3D 体数据容器：
+- 存储归一化密度数组，含体素间距（spacingX/Y/Z，毫米单位）
+- `uploadTexture()`：上传为 GL_R32F 3D 纹理，考虑各向异性间距
+
+### 7.3 Shepp-Logan Phantom 参数表
+
+经典 Shepp-Logan 头颅 Phantom 由 10 个椭球体叠加定义：
+
+| 椭球体 | 中心 (x,y,z) | 半径 (a,b,c) | 衰减值 | 描述 |
+|--------|-------------|-------------|--------|------|
+| 1 | (0, 0, 0) | (0.69, 0.92, 0.81) | 2.0 | 头骨外廓 |
+| 2 | (0, 0, 0) | (0.6624, 0.874, 0.78) | -0.98 | 颅内空气 |
+| 3 | (-0.22, 0, -0.25) | (0.41, 0.16, 0.21) | -0.02 | 脑室 |
+| 4 | (0.22, 0, -0.25) | (0.31, 0.11, 0.22) | -0.02 | 脑室 |
+| 5 | (0, 0.35, -0.25) | (0.21, 0.25, 0.41) | 0.02 | 组织 |
+| 6 | (0, 0.1, -0.25) | (0.046, 0.046, 0.05) | 0.02 | 脑结构 |
+| 7 | (-0.08, -0.65, -0.25) | (0.046, 0.023, 0.05) | 0.01 | 细小结构 |
+| 8 | (0.06, -0.65, -0.25) | (0.046, 0.023, 0.05) | 0.01 | 细小结构 |
+| 9 | (0.06, -0.105, -0.625) | (0.056, 0.04, 0.1) | 0.02 | 颅底 |
+| 10 | (0, 0.1, 0.625) | (0.056, 0.056, 0.1) | -0.02 | 颅顶 |
+
+**椭球体方程**：`(x-cx)²/a² + (y-cy)²/b² + (z-cz)²/c² ≤ 1` 时该点为内部，累加衰减值。
+
+---
+
+## 8. 关键代码解析
+
+### 8.1 DICOM Tag 解析
+
+```cpp
+// 读取一个 Data Element：(group, element, VR, length, value)
+bool readDataElement(FILE* fp, uint16_t& group, uint16_t& elem,
+                     std::vector<uint8_t>& value) {
+    // 读取 Tag（4字节：group 2字节 + element 2字节，Little Endian）
+    if (fread(&group, 2, 1, fp) != 1) return false;
+    if (fread(&elem,  2, 1, fp) != 1) return false;
+
+    char vr[3] = {0};
+    uint32_t length = 0;
+
+    // 判断显式 VR：读取 2 字节，检查是否为可见 ASCII 字符
+    fread(vr, 2, 1, fp);
+    if (isalpha(vr[0]) && isalpha(vr[1])) {
+        // 显式 VR
+        std::string vrStr(vr, 2);
+        if (vrStr == "OB" || vrStr == "OW" || vrStr == "SQ" ||
+            vrStr == "UN" || vrStr == "UT" || vrStr == "UC") {
+            uint16_t reserved; fread(&reserved, 2, 1, fp);  // 跳过保留字节
+            fread(&length, 4, 1, fp);                         // 4字节长度
+        } else {
+            uint16_t len16; fread(&len16, 2, 1, fp);
+            length = len16;
+        }
+    } else {
+        // 隐式 VR：2字节 VR 实际上是长度的低16位
+        uint16_t len_lo = *(uint16_t*)vr;
+        uint16_t len_hi; fread(&len_hi, 2, 1, fp);
+        length = (uint32_t)len_hi << 16 | len_lo;
+    }
+
+    value.resize(length);
+    fread(value.data(), 1, length, fp);
+    return true;
+}
+```
+
+### 8.2 关键 Tag 提取
+
+```cpp
+// 常用 Tag 值提取辅助函数
+float parseDS(const std::vector<uint8_t>& v) {
+    // DS (Decimal String)：ASCII 字符串表示的浮点数
+    std::string s(v.begin(), v.end());
+    return std::stof(s);
+}
+
+int16_t parseInt16(const std::vector<uint8_t>& v) {
+    // SS (Signed Short)：2字节有符号整数，Little Endian
+    return *(int16_t*)v.data();
+}
+
+// Tag 分发
+if (group == 0x0028 && elem == 0x0010)  // Rows
+    slice.rows = parseInt16(value);
+else if (group == 0x0028 && elem == 0x0011)  // Columns
+    slice.cols = parseInt16(value);
+else if (group == 0x0028 && elem == 0x1052)  // Rescale Intercept
+    slice.rescaleIntercept = parseDS(value);
+```
+
+### 8.3 Shepp-Logan Phantom 生成
+
+```cpp
+std::vector<float> generateSheppLogan(int N) {
+    std::vector<float> data(N*N*N, 0.0f);
+    
+    // 10 个椭球体参数 {cx, cy, cz, a, b, c, attenuation}
+    static const float ellipsoids[][7] = {
+        { 0,     0,     0,     0.6900f, 0.9200f, 0.8100f,  2.00f },
+        { 0,     0,     0,     0.6624f, 0.8740f, 0.7800f, -0.98f },
+        // ... 10个
+    };
+    
+    for (int z = 0; z < N; ++z)
+    for (int y = 0; y < N; ++y)
+    for (int x = 0; x < N; ++x) {
+        // 归一化坐标 [-1, 1]
+        float nx = (float)x/(N-1)*2-1;
+        float ny = (float)y/(N-1)*2-1;
+        float nz = (float)z/(N-1)*2-1;
+        
+        float val = 0.0f;
+        for (auto& e : ellipsoids) {
+            float dx = nx - e[0], dy = ny - e[1], dz = nz - e[2];
+            // 椭球方程：内部返回 ≤ 1
+            if (dx*dx/(e[3]*e[3]) + dy*dy/(e[4]*e[4]) + dz*dz/(e[5]*e[5]) <= 1.0f)
+                val += e[6];
+        }
+        data[z*N*N + y*N + x] = val;
+    }
+    
+    // 归一化到 [0,1]
+    float minV = *std::min_element(data.begin(), data.end());
+    float maxV = *std::max_element(data.begin(), data.end());
+    for (auto& v : data) v = (v - minV) / (maxV - minV);
+    return data;
+}
+```
+
+---
+
+## 9. 调用时序图
+
+```mermaid
+sequenceDiagram
+    participant Main as main.cpp
+    participant DS as DicomSeries
+    participant SL as SheppLogan
+    participant GL as OpenGL
+
+    alt 提供了 DICOM 目录
+        Main->>DS: loadDirectory(argv[1])
+        DS->>DS: 扫描 .dcm 文件，排序
+        loop 每个 .dcm 文件
+            DS->>DS: DicomSlice::load(path)
+            DS->>DS: 解析 Preamble + Tag 序列
+            DS->>DS: 提取 Rows, Cols, PixelSpacing 等
+            DS->>DS: 读取 PixelData
+        end
+        DS->>Main: toVolumeData(huMin, huMax)
+        DS->>DS: HU 归一化，切片组装为 3D 数组
+    else 无 DICOM 数据
+        Main->>SL: generateSheppLogan(N)
+        SL->>SL: 10 椭球体叠加计算
+        SL->>Main: 归一化 float 数组
+    end
+
+    Main->>GL: glCreateTextures(GL_TEXTURE_3D)
+    Main->>GL: glTextureStorage3D(GL_R32F)
+    Main->>GL: glTextureSubImage3D
+
+    loop 每帧渲染
+        Main->>GL: 绑定纹理，设置 uniform
+        Main->>GL: DrawArrays → DVR
+        Main->>GL: ImGui 显示元数据
+    end
+```
+
+---
+
+## 10. 常见坑
+
+**坑1：字节序问题（Little Endian vs Big Endian）**
+
+症状：像素值全错，图像显示为噪声。原因：DICOM 标准默认使用 Little Endian（除了极少数旧格式），但某些早期 DICOM 文件或特定传输语法使用 Big Endian（Transfer Syntax UID = 1.2.840.10008.1.2.2）。
+修复：检查 Transfer Syntax UID（Tag 0002,0010），如果是 Big Endian，逐字节交换 int16 数组。
+
+**坑2：隐式 VR 检测失败**
+
+症状：解析半途崩溃，或错误跳过了关键 Tag。原因：隐式 VR 中没有 2 字节的 VR 字段，两字节都是长度的一部分；如果错误地把隐式 VR 当显式处理，长度字段偏移 2 字节，导致后续全部错位。
+修复：通过 Transfer Syntax UID 判断是否显式 VR。默认传输语法（1.2.840.10008.1.2）是隐式 VR Little Endian。
+
+**坑3：压缩像素数据（JPEG/RLE）**
+
+症状：PixelData 读取后像素值完全不对，尺寸也不匹配。原因：DICOM 支持多种像素数据压缩（JPEG Baseline、JPEG-LS、RLE）。本模块只支持未压缩格式。
+修复：检查 Tag (0002,0010) Transfer Syntax UID。如果不是 1.2.840.10008.1.2.x（无压缩系列），给出错误提示，建议使用 dcmtk 解压。
+
+**坑4：Pixel Data 奇数长度 Padding**
+
+症状：PixelData 长度比 rows×cols×2 大 1 字节，导致最后一个像素被截断。原因：DICOM 规定所有 Data Element 的 Value Length 必须为偶数，奇数长度时补 0 字节。
+修复：读取 pixelData 时使用 `min(value.size(), (size_t)rows*cols*2)` 而不是假设 `value.size() == rows*cols*2`。
+
+**坑5：多帧 DICOM（Multi-frame）**
+
+症状：预期是多个文件但实际整个序列在一个文件中，loadDirectory 只找到一个文件。原因：某些 CT 设备输出多帧 DICOM（Tag 0028,0008 Number of Frames），一个文件包含所有切片。
+修复：检查 Number of Frames，如果 > 1，在 DicomSlice::load() 中提取所有帧为独立切片。
+
+**坑6：Instance Number vs Slice Location 排序**
+
+症状：重建的 3D 体数据层次顺序错乱。原因：切片排序有两种依据：Tag (0020,0013) Instance Number（序号，可能不连续）和 Tag (0020,1041) Slice Location（毫米位置，最可靠）。
+修复：优先使用 Slice Location 排序；如果没有该 Tag，退而使用 Instance Number；最后才按文件名字母顺序。
+
+**坑7：缺少 DICOM 前缀验证**
+
+症状：程序尝试解析普通 JPEG/PNG 文件（可能与 .dcm 文件混在同一目录），导致崩溃。原因：没有验证文件头的 DICOM Magic "DICM"（偏移 128 处）。
+修复：文件开头读 132 字节，检查 bytes[128..131] == "DICM"，否则跳过该文件。
+
+**坑8：HU 范围外的裁剪**
+
+症状：CT 骨骼（>1000 HU）在归一化后全部被裁剪为 1.0，失去内部结构。原因：toVolumeData 的 huMax 默认值不够大，或者裁剪公式错误。
+修复：根据实际数据调整 huMin/huMax 范围；医学数据通常 [-1024, 3072]，覆盖所有临床 HU 值。
+
+---
+
+## 11. 练习题
+
+### 练习 1：真实 DICOM 目录加载
+
+如果已有测试 DICOM 数据（可从 The Cancer Imaging Archive 下载免费数据集），实现完整的 loadDirectory 功能，验证本模块能正确加载并显示真实 CT 数据。观察与 Shepp-Logan Phantom 的视觉差异。
+
+### 练习 2：患者信息面板
+
+从 DicomSeries 中提取并在 ImGui 中显示患者信息：PatientName、StudyDate、Modality、SeriesDescription、体素间距、数据尺寸。
+
+### 练习 3：多帧 DICOM 支持
+
+修改 DicomSlice::load() 支持多帧 DICOM（Number of Frames > 1），确保单个多帧文件和多个单帧文件都能正确处理。
+
+### 练习 4：HU 值直方图
+
+计算加载后体数据的 HU 值分布直方图，在 ImGui 中使用 PlotHistogram 显示。直方图有助于选择合适的 Window/Level 设置。
+
+### 练习 5：导出 PNG 切片
+
+在轴位视图中，按下 S 键将当前切片导出为 PNG 文件（使用 stb_image_write.h），文件名包含切片位置和患者 ID。
+
+---
+
+## 12. 延伸阅读
+
+| 资料 | 说明 |
+|------|------|
+| DICOM Standard Part 5 | Data Structures and Encoding（标签、VR、传输语法） |
+| DICOM Standard Part 6 | Data Dictionary（完整Tag列表，7000+条目） |
+| [dcmtk](https://dicom.offis.de/dcmtk.php.en) | 工业级 DICOM 工具包（C++） |
+| [orthanc](https://www.orthanc-server.com/) | 开源 DICOM 服务器，含 REST API |
+| [TCIA](https://www.cancerimagingarchive.net/) | The Cancer Imaging Archive，免费 DICOM 数据集 |
+| Shepp & Logan (1974) *The Fourier Reconstruction of a Head Section* | Phantom 原始论文 |
+| Hounsfield G.N. (1980) Nobel Lecture | CT 发明人诺贝尔奖演讲，HU 值历史 |
+

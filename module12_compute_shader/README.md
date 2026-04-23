@@ -498,3 +498,304 @@ Compute Shader 可以将结果写入：
 - NVIDIA Parallel Forall: "CUDA Best Practices Guide"（Shared Memory 模式通用于 GLSL Compute）
 - Takeshige (2015), "The Basics of GPU Voxel Raymarching", GDC Vault
 - Morgan McGuire, "Compute Shader Checklist", Graphics Codex 2023
+
+---
+
+## 7. 实现架构
+
+### 7.1 文件结构
+
+```
+module12_compute_shader/
+├── CMakeLists.txt
+├── include/
+│   └── compute_renderer.h    # ComputeRenderer：CS程序、image2D、渐进瓦片状态
+├── shaders/
+│   ├── raycast.comp          # Compute Shader 光线投射
+│   ├── blit.vert             # 全屏三角形（无 VBO，gl_VertexID 生成）
+│   ├── blit.frag             # 从 image2D 读取并输出
+│   ├── frag_raycast.vert     # Fragment Shader 路径：包围盒顶点
+│   └── frag_raycast.frag     # Fragment Shader 路径：标准 DVR
+├── src/
+│   └── main.cpp              # 双路径切换、工作组大小选择、GPU 时间戳对比
+└── README.md
+```
+
+### 7.2 ComputeRenderer 结构
+
+```cpp
+struct ComputeRenderer {
+    GLuint csProgram   = 0;   // Compute Shader 程序
+    GLuint outputImage = 0;   // GL_RGBA32F image2D 输出纹理
+    GLuint blitProgram = 0;   // Blit 程序（显示 image2D）
+
+    int    tileX = 0, tileY = 0;    // 渐进渲染：当前瓦片坐标
+    int    tileSize = 64;            // 每次渲染的瓦片大小
+    bool   progressive = false;      // 是否启用渐进模式
+
+    // 初始化 CS 程序和 image2D 纹理（fbW×fbH）
+    void init(int fbW, int fbH, const char* csPath);
+
+    // 执行一次 CS dispatch（全图或一个瓦片）
+    void dispatch(int fbW, int fbH, int workgroupSizeX, int workgroupSizeY,
+                  GLuint volumeTex, GLuint tfTex,
+                  glm::vec3 cameraPos, glm::mat4 invView);
+
+    // 将 image2D 结果 Blit 到当前帧缓冲
+    void blit(int fbW, int fbH);
+};
+```
+
+### 7.3 Compute Shader 路径 vs Fragment Shader 路径对比
+
+| 特性 | Fragment Shader | Compute Shader |
+|------|-----------------|----------------|
+| 线程映射 | 每个像素对应一个 Fragment | 每个 invocation 对应一个像素（手动映射） |
+| 输出方式 | fragColor → FBO | imageStore → image2D |
+| 调度单位 | Draw call + 光栅化 | glDispatchCompute(w/gx, h/gy, 1) |
+| 共享内存 | 不可用 | 可用（shared 关键字） |
+| 负载均衡 | GPU 自动 | 手动（工作组大小影响占用率） |
+| 瓦片渲染 | 需要 Scissor 测试 | 只 dispatch 瓦片范围即可 |
+| 早期退出 | discard | return（无栅格化开销）|
+
+---
+
+## 8. 关键代码解析
+
+### 8.1 Compute Shader：像素坐标到光线
+
+```glsl
+// raycast.comp
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(rgba32f, binding = 0) uniform image2D uOutput;
+
+uniform sampler3D uVolume;
+uniform sampler1D uTF;
+uniform vec3  uCameraPos;
+uniform mat4  uInvViewProj;  // 从 NDC 反投影到世界空间的矩阵
+uniform int   uSteps;
+
+void main() {
+    // 当前 invocation 对应的像素坐标
+    ivec2 pixelCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 imageSize  = imageSize(uOutput);
+
+    // 越界检查（图像尺寸可能不是工作组大小的整数倍）
+    if (pixelCoord.x >= imageSize.x || pixelCoord.y >= imageSize.y)
+        return;
+
+    // NDC 坐标（[-1,1]²）
+    vec2 ndc = (vec2(pixelCoord) + 0.5) / vec2(imageSize) * 2.0 - 1.0;
+
+    // 从 NDC 反投影到世界空间光线方向
+    vec4 nearH = uInvViewProj * vec4(ndc, -1.0, 1.0);
+    vec4 farH  = uInvViewProj * vec4(ndc,  1.0, 1.0);
+    vec3 nearW = nearH.xyz / nearH.w;
+    vec3 farW  = farH.xyz  / farH.w;
+    vec3 rayDir = normalize(farW - nearW);
+
+    // 后续：AABB 相交 + 步进 + Over 合成（同 dvr.frag）
+    vec4 color = rayCast(uCameraPos, rayDir, uSteps);
+
+    // 写入 image2D（不是 fragColor！）
+    imageStore(uOutput, pixelCoord, color);
+}
+```
+
+### 8.2 glMemoryBarrier 的必要性
+
+```cpp
+// Dispatch CS 后，写入 image2D
+glDispatchCompute(ceilDiv(fbW, 16), ceilDiv(fbH, 16), 1);
+
+// ⚠️ 必须加内存屏障！
+// 告诉 GPU：后续的纹理读取（Blit Shader）必须等 CS 写完
+glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+// 然后才能读取 image2D 并显示
+renderBlit();
+```
+
+**为什么必须加？**：GPU 的写缓冲（write cache）和读缓冲可能不一致。CS 写入 image2D 后，Blit Shader 从同一 image2D 读取，如果没有屏障，读操作可能读到旧数据或未定义值。
+
+### 8.3 渐进式瓦片调度
+
+```cpp
+void ComputeRenderer::dispatch(/* ... */) {
+    if (progressive) {
+        // 每帧只渲染一个瓦片
+        int tilesX = ceilDiv(fbW, tileSize);
+        int tilesY = ceilDiv(fbH, tileSize);
+
+        int x0 = tileX * tileSize;
+        int y0 = tileY * tileSize;
+        int w  = std::min(tileSize, fbW - x0);
+        int h  = std::min(tileSize, fbH - y0);
+
+        glUniform2i(locOffset, x0, y0);  // 告诉 CS 从哪个像素开始
+        glDispatchCompute(ceilDiv(w, 16), ceilDiv(h, 16), 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+
+        // 推进到下一个瓦片
+        if (++tileX >= tilesX) { tileX = 0; ++tileY; }
+        if (tileY >= tilesY)   { tileX = 0; tileY = 0; }
+    } else {
+        // 全图一次 dispatch
+        glDispatchCompute(ceilDiv(fbW, 16), ceilDiv(fbH, 16), 1);
+        glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+    }
+}
+```
+
+---
+
+## 9. 调用时序图
+
+```mermaid
+sequenceDiagram
+    participant Main as main.cpp
+    participant CR as ComputeRenderer
+    participant GL as OpenGL/GPU
+    participant CS as raycast.comp
+    participant Blit as blit.frag
+
+    Main->>CR: init(fbW, fbH, "shaders/raycast.comp")
+    CR->>GL: glCreateProgram + glAttachShader(CS) + glLinkProgram
+    CR->>GL: glCreateTextures(GL_TEXTURE_2D) → outputImage
+    CR->>GL: glTextureStorage2D(GL_RGBA32F, fbW, fbH)
+
+    loop 每帧（CS 模式）
+        Main->>GL: glBindTextureUnit(0, volumeTex)
+        Main->>GL: glBindTextureUnit(1, tfTex)
+        Main->>CR: dispatch(fbW, fbH, 16, 16, ...)
+        CR->>GL: glBindImageTexture(0, outputImage, GL_RGBA32F, GL_WRITE_ONLY)
+        CR->>GL: glUseProgram(csProgram)
+        CR->>GL: glUniform* (camera, volume, TF)
+        CR->>GL: glDispatchCompute(fbW/16, fbH/16, 1)
+        GL->>CS: 执行 16×16 工作组
+        CS->>CS: gl_GlobalInvocationID → 像素坐标
+        CS->>CS: NDC → 光线方向（uInvViewProj）
+        CS->>CS: Ray Cast 步进
+        CS->>GL: imageStore(uOutput, pixelCoord, color)
+        CR->>GL: glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+
+        Main->>CR: blit(fbW, fbH)
+        CR->>GL: glBindTextureUnit(0, outputImage)
+        CR->>GL: glUseProgram(blitProgram)
+        CR->>GL: glDrawArrays(GL_TRIANGLES, 0, 3)  [全屏三角形]
+        GL->>Blit: 执行
+        Blit->>GL: texelFetch(uOutput, coord) → fragColor
+    end
+```
+
+---
+
+## 10. 工作组大小与 GPU 占用率
+
+### 10.1 NVIDIA GPU Warp 模型
+
+- 1 个 Warp = 32 个线程（同步执行同一指令）
+- 工作组内的线程按 Warp 分组执行
+- 最佳实践：工作组大小应是 32 的倍数
+
+| 工作组大小 | 总线程数 | Warp数 | 适用场景 |
+|-----------|---------|--------|----------|
+| 8×8 | 64 | 2 | 小 SM，内存受限 |
+| 16×16 | 256 | 8 | **推荐默认** |
+| 32×8 | 256 | 8 | 水平方向连续内存访问 |
+| 32×32 | 1024 | 32 | 寄存器充足时最高占用率 |
+
+### 10.2 占用率计算（以 RTX 3070 为例）
+
+- 每个 SM 最大 1536 个线程
+- 工作组大小 16×16=256 线程：每 SM 可同时跑 6 个工作组（1536/256=6）
+- 注册文件限制：如果 CS 使用 40 个寄存器，每线程 40 个 × 256 × 6 = 61440，超过 SM 限制（65536），降到 5 个工作组
+
+---
+
+## 11. 常见坑
+
+**坑1：图像尺寸不是工作组大小的整数倍**
+
+症状：屏幕边缘出现黑色条带（越界 invocation 写入 image2D 边界外）。原因：`glDispatchCompute(fbW/16, fbH/16, 1)` 使用整数除法，如果 fbW 不是 16 的倍数，最后一行/列的像素没有对应 invocation。
+修复：使用向上取整 `ceilDiv(fbW, 16)` 并在 CS 中加越界检查。
+
+**坑2：image2D 绑定单元与着色器声明不一致**
+
+症状：`glDispatchCompute` 后 image2D 内容为 0 或随机值。原因：`glBindImageTexture(unit, ...)` 中的 unit 必须和 GLSL 中 `layout(rgba32f, binding=X)` 的 X 一致。
+修复：用常量定义绑定点：`constexpr int IMAGE_UNIT = 0;`，两处都引用此常量。
+
+**坑3：内存屏障类型选错**
+
+症状：偶尔出现画面撕裂（image2D 部分区域还未完成）。原因：`GL_TEXTURE_FETCH_BARRIER_BIT` 保护纹理采样（sampler）读取，但 CS 写入的是 image2D，应使用 `GL_SHADER_IMAGE_ACCESS_BARRIER_BIT`。
+修复：区分两种屏障用途；如果不确定，可以用 `GL_ALL_BARRIER_BITS`（性能较低但安全）。
+
+**坑4：Compute Shader 程序创建流程不同**
+
+症状：CS 程序链接失败，报错找不到 vertex/fragment stage。原因：Compute Shader 程序只有一个 stage，不能附加 vertex/fragment shader，否则链接失败。
+修复：CS 程序只 attach 一个 GL_COMPUTE_SHADER；普通程序只 attach vert+frag，不能混用。
+
+**坑5：image2D 格式与 GLSL 类型不匹配**
+
+症状：CS 运行成功但 Blit 显示全黑。原因：`glTextureStorage2D(GL_RGBA32F)` 的格式必须和 GLSL 中 `layout(rgba32f, ...)` 声明完全一致。若声明为 `rgba16f` 但纹理是 `GL_RGBA32F`，结果未定义。
+修复：保持 C++ 端（`GL_RGBA32F`）和 GLSL 端（`layout(rgba32f, ...)`）格式一致。
+
+**坑6：渐进渲染时相机移动后未重置瓦片**
+
+症状：相机移动后，新视角的图像和旧视角混合，出现"鬼影"。原因：渐进模式下，相机变化时应将 tileX/tileY 重置为 0，从头重新渲染，而不是继续渐进。
+修复：检测相机/参数变化，如有变化立即重置瓦片计数器并清空 image2D。
+
+**坑7：工作组大小超出 GL_MAX_COMPUTE_WORK_GROUP_SIZE**
+
+症状：`glDispatchCompute` 后驱动报 GL_INVALID_VALUE。原因：OpenGL 规范保证每维至少 1024，但实际大小因驱动而异，且 XYZ 三维的乘积不能超过 `GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS`。
+修复：程序启动时查询 `glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_SIZE, 0/1/2, &max)`，据此限制用户可选的工作组大小。
+
+**坑8：Blit 使用 texture() 而不是 texelFetch()**
+
+症状：Blit 后图像模糊或有双线性插值的痕迹。原因：`texture(sampler, uv)` 会做双线性插值，当 uv 精度不够时会引入轻微模糊。对于 1:1 像素对应的 Blit，应使用整数坐标的 `texelFetch(sampler, ivec2(coord), 0)`。
+修复：在 blit.frag 中使用 `texelFetch(uOutput, ivec2(gl_FragCoord.xy), 0)`。
+
+---
+
+## 12. 练习题
+
+### 练习 1：工作组大小性能对比
+
+在 ImGui 中添加工作组大小选择（4×4, 8×8, 16×16, 32×32），使用 GL_TIME_ELAPSED 查询每种大小的 GPU 耗时，绘制性能对比柱状图。
+
+### 练习 2：共享内存优化
+
+在 CS 中添加共享内存缓存，预先加载当前工作组覆盖的体数据区域到共享内存，减少全局纹理访问次数。注意：体数据的 3D 分布与 2D 工作组的关系复杂，需要仔细设计。
+
+### 练习 3：CS 与 FS 精度对比
+
+编写自动化测试：将 CS 和 FS 的输出各自读取到 CPU（glReadPixels），计算逐像素的 RMSE。理论上两种路径应给出完全相同的结果，如果有差异，分析原因（浮点运算顺序？插值精度？）。
+
+### 练习 4：渐进渲染用户体验
+
+优化渐进渲染：
+- 相机停止移动后才开始渐进渲染（检测相机静止时间）
+- 渐进过程中显示进度百分比
+- 首帧使用低质量快速渲染（步数=64），完成后切换高质量（步数=256）
+
+### 练习 5：多 CS dispatch 管线
+
+设计一个两阶段 CS 管线：
+1. 第一个 CS（downsample）：以 1/4 分辨率快速渲染体数据
+2. 第二个 CS（upsample）：使用双线性插值将结果上采样到全分辨率
+3. 对比质量损失和性能提升
+
+---
+
+## 13. 延伸阅读
+
+| 资料 | 说明 |
+|------|------|
+| OpenGL 4.5 Spec §19 | Compute Shaders 完整规范 |
+| NVIDIA GPU Architecture Whitepaper | Warp、SM、占用率详细说明 |
+| Hadwiger et al. (2018) *Interactive Large-Scale Volume Visualization* | 大规模体数据的 CS 渲染技术 |
+| Fatahalian et al. *Understanding the Efficiency of GPU Algorithms for Matrix-Matrix Multiplication* | Roofline 模型应用 |
+| AMD GCN Shader Programming Guide | AMD GPU Wavefront 模型（对应 NVIDIA Warp）|
+| Vulkan Compute Shader Tutorial | CS 概念在 Vulkan 中的对比，有助理解差异 |
+| CUDA C Programming Guide §3 | NVIDIA GPU 线程模型（与 OpenGL CS 相似） |
+
